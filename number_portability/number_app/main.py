@@ -597,10 +597,13 @@ def select_call(req: CallSelectReq) -> dict:
 def confirm_call(call_id: str, payload: dict) -> dict:
     accept = bool(payload.get("accept", True))
     reason = payload.get("reason")
+    forward = {"accept": accept, "reason": reason}
+    # 透传演练用的故障注入开关（丢失接入确认回复等），只发给交换机，不影响本地判断
+    for key in ("drop_billing_reply", "simulate_lost_authorize_reply"):
+        if key in payload:
+            forward[key] = bool(payload[key])
     try:
-        resp = client.post(
-            f"/calls/{call_id}/confirm", json={"accept": accept, "reason": reason}
-        )
+        resp = client.post(f"/calls/{call_id}/confirm", json=forward)
         resp.raise_for_status()
     except httpx.HTTPStatusError as exc:
         raise _http_4xx(exc)

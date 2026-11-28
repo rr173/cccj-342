@@ -1,9 +1,16 @@
 #!/usr/bin/env bash
-# 重启两个服务（保留各自 SQLite 数据），然后以重启模式续跑演练第二阶段。
+# 重启三个服务（保留各自 SQLite 数据），然后以重启模式续跑演练第二阶段。
+# 默认续跑计费演练；设置 DEMO=port 可续跑既有携转演练。
 set -euo pipefail
 cd "$(dirname "$0")"
 ./stop_services.sh || true
 sleep 1
 ./run_services.sh
-ctx="${RESTART_CONTEXT:?need RESTART_CONTEXT env var from first demo run}"
-DEMO_AFTER_RESTART=1 RESTART_CONTEXT="$ctx" .venv/bin/python tests/demo_scenario.py
+
+if [ "${DEMO:-billing}" = "port" ]; then
+  ctx="${RESTART_CONTEXT:?need RESTART_CONTEXT env var from the portability demo}"
+  DEMO_AFTER_RESTART=1 RESTART_CONTEXT="$ctx" .venv/bin/python tests/demo_scenario.py
+else
+  ctx="${BILLING_RESTART_CONTEXT:?need BILLING_RESTART_CONTEXT env var from the billing demo}"
+  DEMO_AFTER_RESTART=1 BILLING_RESTART_CONTEXT="$ctx" .venv/bin/python tests/demo_billing.py
+fi

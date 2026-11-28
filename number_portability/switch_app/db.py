@@ -59,6 +59,8 @@ CREATE TABLE IF NOT EXISTS switch_order_numbers(
 );
 
 -- 呼叫选择事实：选择瞬间固化运营商/接入点/代次，确认阶段绝不重查归属
+-- billing_* 列记录交换机与账务服务之间的同步状态（账务库由账务服务独占，
+-- 交换机只保存「我是否已确认对方落账」的本地镜像，绝不直接读写账务库）。
 CREATE TABLE IF NOT EXISTS calls(
     call_id       TEXT PRIMARY KEY,
     number        TEXT NOT NULL,
@@ -76,9 +78,23 @@ CREATE INDEX IF NOT EXISTS idx_calls_endpoint_status ON calls(endpoint, status);
 CREATE INDEX IF NOT EXISTS idx_calls_number ON calls(number);
 """
 
+# 后加列：沿用已有数据库时自动补齐，避免破坏既有携转数据
+_BILLING_COLUMNS = {
+    "billing_status": "TEXT NOT NULL DEFAULT 'NONE'",
+    "billing_sync": "TEXT NOT NULL DEFAULT 'SYNCED'",
+    "ledger_authorized_seconds": "INTEGER NOT NULL DEFAULT 0",
+    "ledger_charged_amount": "INTEGER NOT NULL DEFAULT 0",
+    "elapsed_seconds": "INTEGER NOT NULL DEFAULT 0",
+    "ledger_note": "TEXT",
+}
+
 
 def init_db() -> None:
     with _init_lock:
         conn = get_conn()
         conn.executescript(SCHEMA)
+        existing = {r["name"] for r in conn.execute("PRAGMA table_info(calls)").fetchall()}
+        for name, decl in _BILLING_COLUMNS.items():
+            if name not in existing:
+                conn.execute(f"ALTER TABLE calls ADD COLUMN {name} {decl}")
         conn.commit()
