@@ -39,6 +39,38 @@ CREATE TABLE IF NOT EXISTS routes(
     generation  INTEGER NOT NULL
 );
 
+-- 号码回收/再发放期间的「新建呼叫闸门」。
+-- 停用生效 = 闸门落下；再发放生效 = 闸门抬起并把路由指向新一代分配。
+-- 闸门只作用于这个号码：其他号码的呼叫照常选择、互不阻塞。
+CREATE TABLE IF NOT EXISTS number_holds(
+    operation_id        TEXT PRIMARY KEY,
+    number              TEXT NOT NULL CHECK(length(number) > 0),
+    allocation_id       TEXT NOT NULL,
+    state               TEXT NOT NULL CHECK(state IN ('ACTIVE','RELEASED')),
+    effective_clock     INTEGER NOT NULL,
+    quarantine_seconds  INTEGER NOT NULL DEFAULT 0 CHECK(quarantine_seconds >= 0),
+    reissue_at_clock    INTEGER,
+    reissue_operation_id TEXT,
+    new_allocation_id   TEXT,
+    generation          INTEGER,
+    released_clock      INTEGER,
+    created_at          TEXT NOT NULL,
+    released_at         TEXT
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_hold_active_number
+    ON number_holds(number) WHERE state='ACTIVE';
+CREATE INDEX IF NOT EXISTS idx_hold_number ON number_holds(number, created_at);
+
+-- 号码当前的账务分配（交换机侧镜像）：选择呼叫时把 allocation_id 固化进 calls，
+-- 后续授权/扣费都按这条分配办理。回收再发放只是把它指向新一代分配，
+-- 在途呼叫的固化值不变。
+CREATE TABLE IF NOT EXISTS number_allocations(
+    number        TEXT PRIMARY KEY,
+    allocation_id TEXT NOT NULL,
+    bound_at      TEXT NOT NULL,
+    operation_id  TEXT
+);
+
 -- 交换机视角的整批切换单（全成或全败）
 CREATE TABLE IF NOT EXISTS switch_orders(
     switch_id     TEXT PRIMARY KEY,
@@ -161,15 +193,37 @@ _QUEUE_COLUMNS = {
     "enqueue_seq": "INTEGER",
 }
 
+# 号码回收/再发放相关后加列：
+# - allocation_id：选择瞬间绑定的账务分配（旧客户停用前的分配 / 再发放后的新分配）。
+#   接通与后续授权都按这个分配办理；即使号码已经再发放，在途呼叫仍走旧分配。
+# - allocation_frozen：选择时该号码正处于停用闸门内（结果只有两种：沿用旧分配，或未绑定）。
+#   冻结的呼叫不重查分配，避免在「核清中」被错配到新账户。
+_RECYCLE_COLUMNS = {
+    "allocation_id": "TEXT",
+    "allocation_frozen": "INTEGER NOT NULL DEFAULT 0",
+}
+
+# number_holds 后加列：generation = 抬闸时路由进入的新代次
+_HOLD_COLUMNS = {
+    "generation": "INTEGER",
+}
+
 
 def init_db() -> None:
     with _init_lock:
         conn = get_conn()
         conn.executescript(SCHEMA)
         existing = {r["name"] for r in conn.execute("PRAGMA table_info(calls)").fetchall()}
-        for name, decl in {**_BILLING_COLUMNS, **_QUEUE_COLUMNS}.items():
+        for name, decl in {**_BILLING_COLUMNS, **_QUEUE_COLUMNS,
+                           **_RECYCLE_COLUMNS}.items():
             if name not in existing:
                 conn.execute(f"ALTER TABLE calls ADD COLUMN {name} {decl}")
+        hold_existing = {
+            r["name"] for r in conn.execute("PRAGMA table_info(number_holds)").fetchall()
+        }
+        for name, decl in _HOLD_COLUMNS.items():
+            if name not in hold_existing:
+                conn.execute(f"ALTER TABLE number_holds ADD COLUMN {name} {decl}")
         conn.execute(
             "INSERT OR IGNORE INTO sim_clock(id, now_sec) VALUES(1, 0)"
         )

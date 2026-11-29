@@ -25,6 +25,9 @@ from .queue_helpers import (
 )
 from .schemas import (
     AdvanceReq,
+    AllocationBindReq,
+    AllocationClockReq,
+    AllocationMirrorReq,
     ConfirmReq,
     ExecuteReq,
     HangupReq,
@@ -124,7 +127,67 @@ def _call_brief(row) -> dict:
         "queue_endpoint": row["queue_endpoint"],
         "queue_state": row["queue_state"],
         "enqueue_seq": row["enqueue_seq"],
+        "allocation_id": row["allocation_id"],
+        "allocation_frozen": bool(row["allocation_frozen"]),
     }
+
+
+# ---------------------------------------------------------------- 号码回收闸门
+#
+# 停用生效 = 这个号码的闸门落下；再发放生效 = 闸门抬起并把路由/分配指向新一代。
+# 闸门与路由、分配镜像都落在交换机自己的 SQLite，选择呼叫时在同一 IMMEDIATE
+# 事务里判定，因此「停用生效到再发放生效之间两条入口都不能新建呼叫」,
+# 而其他号码完全不受影响（没有全局锁，也没有全局阻塞）。
+# 在途呼叫在选择时已固化 allocation_id，闸门落下/抬起都不改写它的分配。
+
+
+def _effective_hold(conn, number: str):
+    """该号码当前生效的闸门（没有则 None）。"""
+    now_sec = _clock_now(conn)
+    return conn.execute(
+        "SELECT * FROM number_holds WHERE number=? AND state='ACTIVE'"
+        " AND effective_clock<=?",
+        (number, now_sec),
+    ).fetchone()
+
+
+def _auto_apply_releases(conn) -> list[str]:
+    """把已到点的再发放闸门自动抬起（调用方持有事务）。
+
+    幂等：重复调用不会重复抬闸，也不会改写任何在途呼叫的分配。
+    返回本次抬闸的 operation_id 列表。
+    """
+    now_sec = _clock_now(conn)
+    due = conn.execute(
+        "SELECT * FROM number_holds WHERE state='ACTIVE' AND new_allocation_id IS NOT NULL"
+        " AND reissue_at_clock IS NOT NULL AND reissue_at_clock<=?"
+        " ORDER BY reissue_at_clock, operation_id",
+        (now_sec,),
+    ).fetchall()
+    released = []
+    for hold in due:
+        # 再发放生效：路由进入新一代（接入点沿用停用前的那一个，只有代次前进）
+        conn.execute(
+            "UPDATE routes SET generation=generation+1 WHERE number=?",
+            (hold["number"],),
+        )
+        gen_row = conn.execute(
+            "SELECT generation FROM routes WHERE number=?", (hold["number"],)
+        ).fetchone()
+        generation = gen_row["generation"] if gen_row else None
+        conn.execute(
+            "UPDATE number_holds SET state='RELEASED', released_clock=?, released_at=?,"
+            " generation=? WHERE operation_id=? AND state='ACTIVE'",
+            (now_sec, _now(), generation, hold["operation_id"]),
+        )
+        conn.execute(
+            "UPDATE number_allocations SET allocation_id=?, bound_at=?, operation_id=?"
+            " WHERE number=?",
+            (hold["new_allocation_id"], _now(), hold["reissue_operation_id"],
+             hold["number"]),
+        )
+        released.append(hold["operation_id"])
+    return released
 
 
 # ---------------------------------------------------------------- 初始路由
@@ -162,6 +225,8 @@ def select_call(req: SelectionReq) -> dict:
     conn = db.get_conn()
     conn.execute("BEGIN IMMEDIATE")
     try:
+        # 到点的再发放先抬闸：闸门、路由、分配三者在同一事务内一起生效
+        _auto_apply_releases(conn)
         route = conn.execute(
             "SELECT carrier, endpoint, generation FROM routes WHERE number=?",
             (req.number,),
@@ -170,12 +235,38 @@ def select_call(req: SelectionReq) -> dict:
             conn.rollback()
             raise HTTPException(404, f"number {req.number} not routed on this switch")
 
+        # 停用闸门：该号码在停用生效后、再发放生效前不能新建呼叫
+        hold = _effective_hold(conn, req.number)
+        if hold is not None:
+            conn.rollback()
+            raise HTTPException(
+                409,
+                {
+                    "error": "number_not_in_service",
+                    "number": req.number,
+                    "operation_id": hold["operation_id"],
+                    "hold_since_clock": hold["effective_clock"],
+                    "reissue_at_clock": hold["reissue_at_clock"],
+                    "note": "number is stopped/quarantined; no new call can be created"
+                            " on either entry point until it is reissued",
+                },
+            )
+
         pending = conn.execute(
             "SELECT s.switch_id FROM switch_orders s"
             " JOIN switch_order_numbers n ON n.switch_id=s.switch_id"
             " WHERE s.status='EXECUTING' AND n.number=? LIMIT 1",
             (req.number,),
         ).fetchone()
+
+        # 选择瞬间绑定分配：闸门落下期间（隔离中）冻结当前分配（旧分配或未绑定），
+        # 之后即使号码已再发放，这通在途电话也继续按旧分配办理。
+        alloc = conn.execute(
+            "SELECT allocation_id FROM number_allocations WHERE number=?",
+            (req.number,),
+        ).fetchone()
+        allocation_id = alloc["allocation_id"] if alloc else None
+        frozen = 0
 
         call_id = "call-" + uuid.uuid4().hex
         # 接入点登记了客服队列则入队等待坐席；否则沿用原接听方式（queue_state=NONE）。
@@ -184,46 +275,49 @@ def select_call(req: SelectionReq) -> dict:
             "SELECT endpoint, invite_ttl_sec FROM call_queues WHERE endpoint=?",
             (route["endpoint"],),
         ).fetchone()
+        enqueue_seq = None
         if queue is not None:
             seq_row = conn.execute(
                 "SELECT COALESCE(MAX(enqueue_seq),0)+1 AS next_seq FROM calls"
                 " WHERE queue_endpoint IS NOT NULL"
             ).fetchone()
             enqueue_seq = seq_row["next_seq"]
-            conn.execute(
-                "INSERT INTO calls(call_id,number,carrier,endpoint,generation,status,"
-                "switch_pending,selected_at,queue_endpoint,queue_state,enqueue_seq)"
-                " VALUES(?,?,?,?,?,?,?,?,?, 'QUEUED', ?)",
-                (
-                    call_id,
-                    req.number,
-                    route["carrier"],
-                    route["endpoint"],
-                    route["generation"],
-                    "PENDING",
-                    pending["switch_id"] if pending else None,
-                    _now(),
-                    queue["endpoint"],
-                    enqueue_seq,
-                ),
-            )
             queued = True
         else:
-            conn.execute(
-                "INSERT INTO calls(call_id,number,carrier,endpoint,generation,status,"
-                "switch_pending,selected_at) VALUES(?,?,?,?,?,?,?,?)",
-                (
-                    call_id,
-                    req.number,
-                    route["carrier"],
-                    route["endpoint"],
-                    route["generation"],
-                    "PENDING",
-                    pending["switch_id"] if pending else None,
-                    _now(),
-                ),
-            )
             queued = False
+        conn.execute(
+            "INSERT INTO calls(call_id,number,carrier,endpoint,generation,status,"
+            "switch_pending,selected_at,queue_endpoint,queue_state,enqueue_seq,"
+            " allocation_id,allocation_frozen)"
+            " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,0)",
+            (
+                call_id,
+                req.number,
+                route["carrier"],
+                route["endpoint"],
+                route["generation"],
+                "PENDING",
+                pending["switch_id"] if pending else None,
+                _now(),
+                queue["endpoint"] if queue is not None else None,
+                "QUEUED" if queued else "NONE",
+                enqueue_seq,
+                allocation_id,
+            ),
+        )
+        # 冻结标记取本通呼叫自己的分配：闸门落下且它绑定的正是这次停用的旧分配，
+        # 此后不再重查分配（号码再发放也改不了它）；若它当时未绑定任何分配，
+        # 说明旧分配从未有账户，永远按未绑定处理。
+        if allocation_id is not None:
+            frozen = 1 if conn.execute(
+                "SELECT 1 FROM number_holds WHERE number=? AND state='ACTIVE'"
+                " AND allocation_id=? AND effective_clock<=?",
+                (req.number, allocation_id, _clock_now(conn)),
+            ).fetchone() else 0
+        conn.execute(
+            "UPDATE calls SET allocation_frozen=? WHERE call_id=?",
+            (frozen, call_id),
+        )
         conn.commit()
     except HTTPException:
         raise
@@ -241,6 +335,8 @@ def select_call(req: SelectionReq) -> dict:
         "queued": queued,
         "queue_state": "QUEUED" if queued else "NONE",
         "enqueue_seq": enqueue_seq if queued else None,
+        "allocation_id": allocation_id,
+        "allocation_frozen": bool(frozen),
     }
 
 
@@ -327,7 +423,11 @@ def _confirm_core(call_id: str, req: ConfirmReq, *, via_agent: bool) -> dict:
         "switch_endpoint": call["endpoint"],
         "generation": call["generation"],
         "target_seconds": BLOCK,
+        # 选择时固化的分配：号码再发放也不影响这通在途电话的账户
+        "allocation_id": call["allocation_id"],
     }
+    if req.simulate_ledger_clock_unavailable:
+        authorize["simulate_clock_unavailable"] = True
     try:
         status, body = _ledger_post("/calls/authorize", authorize)
     except LedgerUnavailable as exc:
@@ -407,6 +507,14 @@ def _confirm_core(call_id: str, req: ConfirmReq, *, via_agent: bool) -> dict:
         )
 
     billed = bool(body.get("billed", True))
+    # 账务解析/采纳的分配：落在交换机镜像里，核清与查询都能看到
+    effective_alloc = body.get("allocation_id")
+    if effective_alloc:
+        # 冻结的呼叫：账务已确认它属于这条分配，核清后可以不再重查
+        _update_billing(call_id, allocation_id=effective_alloc)
+        call = db.get_conn().execute(
+            "SELECT * FROM calls WHERE call_id=?", (call_id,)
+        ).fetchone()
     ledger_charged = 0
     connect_pending = False
     can_extend = True
@@ -563,6 +671,7 @@ def advance_call(call_id: str, req: AdvanceReq) -> dict:
                 "switch_endpoint": call["endpoint"],
                 "generation": call["generation"],
                 "target_seconds": target,
+                "allocation_id": call["allocation_id"],
             },
         )
     except LedgerUnavailable as exc:
@@ -961,7 +1070,8 @@ def _sync_billing(call_id: str):
                     "/calls/authorize",
                     {"call_id": call_id, "number": row["number"],
                      "carrier": row["carrier"], "switch_endpoint": row["endpoint"],
-                     "generation": row["generation"], "target_seconds": BLOCK},
+                     "generation": row["generation"], "target_seconds": BLOCK,
+                     "allocation_id": row["allocation_id"]},
                 )
                 if astatus >= 400:
                     # 账务给出权威否定：付不起（402）或通话已结束（409）
@@ -1078,6 +1188,327 @@ def get_call(call_id: str) -> dict:
     if row is None:
         raise HTTPException(404, "call not found")
     return _call_brief(row)
+
+
+@app.post("/calls/{call_id}/allocation")
+def pin_call_allocation(call_id: str, req: dict) -> dict:
+    """核清专用：为在途呼叫补录它固定的分配（不接通、不改路由、不改已发生费用）。
+
+    只接受仍未结束（PENDING/CONNECTED）且尚未固化的呼叫；已接通并已账务的
+    呼叫不允许换账户——那会改写已发生的扣费归属。
+    """
+    allocation_id = (req or {}).get("allocation_id")
+    conn = db.get_conn()
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        row = conn.execute(
+            "SELECT * FROM calls WHERE call_id=?", (call_id,)
+        ).fetchone()
+        if row is None:
+            conn.rollback()
+            raise HTTPException(404, "call not found")
+        if row["status"] not in ("PENDING", "CONNECTED"):
+            conn.rollback()
+            raise HTTPException(409, f"call already terminal: {row['status']}")
+        if row["billing_status"] in ("BILLED",):
+            conn.rollback()
+            raise HTTPException(
+                409, "call is already billed; its allocation cannot be rewritten"
+            )
+        if row["allocation_frozen"]:
+            conn.rollback()
+            raise HTTPException(
+                409, "call allocation is frozen at selection; it is never re-resolved"
+            )
+        conn.execute(
+            "UPDATE calls SET allocation_id=? WHERE call_id=?",
+            (allocation_id, call_id),
+        )
+        conn.commit()
+    except HTTPException:
+        raise
+    except Exception:
+        conn.rollback()
+        raise
+    return _call_brief(db.get_conn().execute(
+        "SELECT * FROM calls WHERE call_id=?", (call_id,)
+    ).fetchone())
+
+
+# ---------------------------------------------------------------- 号码回收 / 再发放（交换机侧）
+
+@app.post("/internal/allocations/mirror")
+def mirror_allocation(req: AllocationMirrorReq) -> dict:
+    """只登记号码的当前分配（供选择时固化），不落闸也不抬闸。"""
+    conn = db.get_conn()
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        conn.execute(
+            "INSERT INTO number_allocations(number,allocation_id,bound_at,operation_id)"
+            " VALUES(?,?,?,NULL) ON CONFLICT(number) DO UPDATE SET"
+            " allocation_id=excluded.allocation_id, bound_at=excluded.bound_at",
+            (req.number, req.allocation_id, _now()),
+        )
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    return {"number": req.number, "allocation_id": req.allocation_id}
+
+
+@app.post("/internal/allocations")
+def bind_allocation(req: AllocationBindReq) -> dict:
+    """登记号码的账务分配；hold=True 落闸（停用生效），hold=False 到点抬闸（再发放）。
+
+    - 落闸只影响这个号码：其他号码的选择/接通完全不受影响；
+    - 抬闸时把路由与分配镜像一起指向新一代，并记录新一代从哪一秒起可用；
+    - 闸门落下期间已在途的呼叫不受影响（它们已固化自己的 allocation_id）。
+    """
+    conn = db.get_conn()
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        now_sec = _clock_now(conn)
+        if req.hold:
+            same = conn.execute(
+                "SELECT * FROM number_holds WHERE operation_id=? AND number=?",
+                (req.operation_id, req.number),
+            ).fetchone()
+            if same is not None:
+                conn.rollback()
+                if (same["allocation_id"] != req.allocation_id
+                        or same["effective_clock"] != req.effective_at_clock
+                        or same["quarantine_seconds"] != req.quarantine_seconds):
+                    raise HTTPException(
+                        409,
+                        {"error": "operation_id_conflict",
+                         "operation_id": req.operation_id},
+                    )
+                return _hold_view(conn, same, now_sec) | {"idempotent": True}
+            route = conn.execute(
+                "SELECT generation FROM routes WHERE number=?", (req.number,)
+            ).fetchone()
+            if route is None:
+                conn.rollback()
+                raise HTTPException(404, f"number {req.number} not routed")
+            if req.quarantine_seconds <= 0:
+                conn.rollback()
+                raise HTTPException(422, "hold requires a positive quarantine_seconds")
+            existing = conn.execute(
+                "SELECT * FROM number_holds WHERE number=? AND state='ACTIVE'"
+                " AND effective_clock<=?",
+                (req.number, now_sec),
+            ).fetchone()
+            if existing is not None:
+                conn.rollback()
+                raise HTTPException(
+                    409,
+                    {
+                        "error": "number_hold_already_active",
+                        "number": req.number,
+                        "operation_id": existing["operation_id"],
+                        "effective_clock": existing["effective_clock"],
+                    },
+                )
+            reissue_at = req.effective_at_clock + req.quarantine_seconds
+            alloc = conn.execute(
+                "SELECT allocation_id FROM number_allocations WHERE number=?",
+                (req.number,),
+            ).fetchone()
+            if alloc is None:
+                conn.execute(
+                    "INSERT INTO number_allocations(number,allocation_id,bound_at,operation_id)"
+                    " VALUES(?,?,?,?)",
+                    (req.number, req.allocation_id, _now(), req.operation_id),
+                )
+            elif alloc["allocation_id"] != req.allocation_id:
+                # 旧客户当前用的分配与交换机镜像不一致：以本次登记的当期分配为准
+                conn.execute(
+                    "UPDATE number_allocations SET allocation_id=?, bound_at=?,"
+                    " operation_id=? WHERE number=?",
+                    (req.allocation_id, _now(), req.operation_id, req.number),
+                )
+            conn.execute(
+                "INSERT INTO number_holds(operation_id,number,allocation_id,state,"
+                " effective_clock,quarantine_seconds,reissue_at_clock,created_at)"
+                " VALUES(?,?,?, 'ACTIVE', ?,?,?,?)",
+                (req.operation_id, req.number, req.allocation_id,
+                 req.effective_at_clock, req.quarantine_seconds, reissue_at, _now()),
+            )
+            # 停用生效前已选路、尚在排队/未首次申请的呼叫：它们属于旧分配。
+            # 选择早于闸门落下，给它们补记旧分配并冻结，之后号码再发放也不改道。
+            conn.execute(
+                "UPDATE calls SET allocation_id=?, allocation_frozen=1"
+                " WHERE number=? AND status IN ('PENDING','CONNECTED')"
+                " AND allocation_id IS NULL",
+                (req.allocation_id, req.number),
+            )
+            conn.commit()
+            return {
+                "operation_id": req.operation_id,
+                "number": req.number,
+                "hold": "ACTIVE",
+                "allocation_id": req.allocation_id,
+                "effective_clock": req.effective_at_clock,
+                "clock_now": now_sec,
+                "quarantine_seconds": req.quarantine_seconds,
+                "reissue_at_clock": reissue_at,
+                "number_in_service": now_sec < req.effective_at_clock,
+            }
+
+        # hold=False：再发放（或重复发送同一次再发放）
+        existing = conn.execute(
+            "SELECT * FROM number_holds WHERE operation_id=?", (req.operation_id,)
+        ).fetchone()
+        if existing is not None:
+            conn.rollback()
+            if existing["new_allocation_id"] != req.allocation_id:
+                raise HTTPException(
+                    409,
+                    {
+                        "error": "operation_id_conflict",
+                        "operation_id": req.operation_id,
+                        "note": "same reissue operation with a different allocation_id",
+                    },
+                )
+            return _hold_view(conn, existing, now_sec) | {"idempotent": True}
+        previous = conn.execute(
+            "SELECT * FROM number_holds WHERE reissue_operation_id=?"
+            " AND state='RELEASED' LIMIT 1",
+            (req.operation_id,),
+        ).fetchone()
+        if previous is not None:
+            # 同一次再发放的重送：闸门已经抬起，返回原事实，不重复抬闸
+            conn.rollback()
+            return _hold_view(conn, previous, now_sec) | {"idempotent": True}
+        quiesce = conn.execute(
+            "SELECT * FROM number_holds WHERE number=? AND state='ACTIVE'"
+            " AND new_allocation_id IS NULL",
+            (req.number,),
+        ).fetchone()
+        if quiesce is None:
+            conn.rollback()
+            raise HTTPException(
+                409,
+                {"error": "no_active_hold", "number": req.number},
+            )
+        if req.effective_at_clock < quiesce["effective_clock"]:
+            conn.rollback()
+            raise HTTPException(
+                409,
+                {
+                    "error": "reissue_before_deactivation",
+                    "effective_clock": quiesce["effective_clock"],
+                },
+            )
+        conn.execute(
+            "UPDATE number_holds SET new_allocation_id=?, reissue_operation_id=?,"
+            " reissue_at_clock=? WHERE operation_id=? AND state='ACTIVE'",
+            (req.allocation_id, req.operation_id, req.effective_at_clock,
+             quiesce["operation_id"]),
+        )
+        if req.effective_at_clock <= now_sec:
+            _auto_apply_releases(conn)
+        row = conn.execute(
+            "SELECT * FROM number_holds WHERE operation_id=?",
+            (quiesce["operation_id"],),
+        ).fetchone()
+        conn.commit()
+    except HTTPException:
+        raise
+    except Exception:
+        conn.rollback()
+        raise
+    return _hold_view(conn, row, now_sec)
+
+
+def _hold_view(conn, hold, now_sec: int) -> dict:
+    return {
+        "operation_id": hold["operation_id"],
+        "reissue_operation_id": hold["reissue_operation_id"],
+        "number": hold["number"],
+        "hold": hold["state"],
+        "allocation_id": hold["allocation_id"],
+        "effective_clock": hold["effective_clock"],
+        "quarantine_seconds": hold["quarantine_seconds"],
+        "reissue_at_clock": hold["reissue_at_clock"],
+        "new_allocation_id": hold["new_allocation_id"],
+        "generation": hold["generation"] if "generation" in hold.keys() else None,
+        "released_clock": hold["released_clock"],
+        "clock_now": now_sec,
+        "number_in_service": hold["state"] == "RELEASED",
+    }
+
+
+@app.post("/internal/allocations/{number}/activate")
+def activate_allocation(number: str) -> dict:
+    """把已到点的再发放立即结算（幂等）：抬起闸门、路由与分配指向新一代。"""
+    conn = db.get_conn()
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        released = _auto_apply_releases(conn)
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    view = get_allocation(number)
+    view["released_holds"] = released
+    return view
+
+
+@app.get("/internal/allocations/{number}")
+def get_allocation(number: str) -> dict:
+    conn = db.get_conn()
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        _auto_apply_releases(conn)
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    alloc = conn.execute(
+        "SELECT * FROM number_allocations WHERE number=?", (number,)
+    ).fetchone()
+    holds = conn.execute(
+        "SELECT * FROM number_holds WHERE number=? ORDER BY created_at",
+        (number,),
+    ).fetchall()
+    now_sec = _clock_now(conn)
+    active = conn.execute(
+        "SELECT COUNT(*) c FROM number_holds WHERE number=? AND state='ACTIVE'"
+        " AND effective_clock<=?",
+        (number, now_sec),
+    ).fetchone()["c"]
+    return {
+        "number": number,
+        "allocation_id": alloc["allocation_id"] if alloc else None,
+        "in_service": active == 0,
+        "clock_now": now_sec,
+        "holds": [_hold_view(conn, h, now_sec) for h in holds],
+    }
+
+
+@app.post("/internal/allocations/{number}/clock")
+def advance_alloc_clock(number: str, req: AllocationClockReq) -> dict:
+    """推进模拟时钟并立即结算到点的再发放（演练用，与客服时钟共用）。"""
+    to_seconds = req.to_seconds
+    conn = db.get_conn()
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        current = _clock_now(conn)
+        if to_seconds < current:
+            conn.rollback()
+            raise HTTPException(
+                409, f"clock can only advance; now={current}, requested={to_seconds}"
+            )
+        conn.execute("UPDATE sim_clock SET now_sec=? WHERE id=1", (to_seconds,))
+        released = _auto_apply_releases(conn)
+        conn.commit()
+    except HTTPException:
+        raise
+    except Exception:
+        conn.rollback()
+        raise
+    return {"clock_now": to_seconds, "released_holds": released}
 
 
 # ---------------------------------------------------------------- 整批切换

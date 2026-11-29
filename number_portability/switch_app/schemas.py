@@ -26,6 +26,9 @@ class ConfirmReq(BaseModel):
     # 演练：模拟「授权回复在途丢失」——账务已记录授权，但交换机没拿到回复，
     #       呼叫保持 PENDING，之后可安全重试（账务按 call_id 幂等）
     simulate_lost_authorize_reply: bool = False
+    # 演练：账务在解析分配时暂时读不到交换机时钟（核清前的未知），
+    #       此时账务必须拒绝猜测新账户，呼叫保持 PENDING
+    simulate_ledger_clock_unavailable: bool = False
 
 class AdvanceReq(BaseModel):
     # 推进到累计 X 秒（模拟时间流逝的确定性接口）；只能推进已接通呼叫
@@ -92,3 +95,40 @@ class InvitationRejectReq(BaseModel):
 
 class ClockAdvanceReq(BaseModel):
     to_seconds: int = Field(ge=0)  # 只能把模拟时钟推进到不小于当前的秒数
+
+
+# ---------------------------------------------------------------- 号码回收 / 再发放
+
+class CallPinAllocationReq(BaseModel):
+    """把一通在途呼叫固定的分配改成给定值（只用于核清：号码已再发放，
+    但这通电话在停用前选路、当时没有分配镜像可固化）。"""
+    allocation_id: Optional[str] = None
+
+
+class AllocationClockReq(BaseModel):
+    to_seconds: int = Field(ge=0)
+
+
+class AllocationMirrorReq(BaseModel):
+    """把号码的当前分配镜像到交换机（不落闸、不抬闸），供选择时固化。"""
+    number: str
+    allocation_id: str
+    effective_at_clock: int = Field(default=0, ge=0)
+
+
+class AllocationBindReq(BaseModel):
+    """为号码登记（或改写）一条账务分配，可同时拉起/落下该号码的停用闸门。
+
+    - allocation_id：账务侧那一期分配给该号码的编号；
+    - hold=True：在 effective_at_clock 这一秒落下闸门（停用生效），此前选路的呼叫
+      沿用旧分配，此后两条入口都不能再为该号码新建呼叫；
+    - hold=False：抬起闸门（再发放生效），此后的新呼叫使用新分配。
+      若 effective_at_clock 在当前时钟之后，则到点才算抬起（期间闸门保持）。
+    """
+    number: str
+    allocation_id: str
+    hold: bool
+    effective_at_clock: int = Field(ge=0)
+    quarantine_seconds: int = Field(default=0, ge=0)
+    operation_id: Optional[str] = None
+    label: Optional[str] = None

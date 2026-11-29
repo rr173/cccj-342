@@ -106,6 +106,50 @@ CREATE TABLE IF NOT EXISTS switch_callbacks(
     note        TEXT,
     at          TEXT NOT NULL
 );
+
+-- 号码回收 / 隔离 / 再发放（一期生命周期一行，状态机持久化，重启可续办）：
+--   ACTIVE      停用已生效，号码在隔离期，两条呼叫入口都不能为它新建呼叫；
+--   QUARANTINED 隔离期满、已具备再发放资格（可发放时间 = reissue_at_clock）；
+--   REISSUED    再发放已生效，路由指向新一代分配，新呼叫用新账户；
+--   ABANDONED   已停用、放弃再发放（号码留在号池）。
+-- 同一号码同一时刻至多一行非终态（部分唯一索引兜底）。allocation_id 为旧分配，
+-- new_allocation_id 为再发放后的新分配；在途呼叫按各自选择时绑定的分配继续办理。
+CREATE TABLE IF NOT EXISTS number_lifecycle(
+    operation_id         TEXT PRIMARY KEY,
+    number               TEXT NOT NULL,
+    owner                TEXT NOT NULL,
+    endpoint             TEXT NOT NULL,
+    allocation_id        TEXT NOT NULL,
+    state                TEXT NOT NULL CHECK(state IN
+                           ('ACTIVE','QUARANTINED','REISSUE_PENDING',
+                            'REISSUED','ABANDONED')),
+    effective_clock      INTEGER NOT NULL,
+    quarantine_seconds   INTEGER NOT NULL CHECK(quarantine_seconds > 0),
+    reissue_at_clock     INTEGER NOT NULL,
+    reason               TEXT,
+    reissue_operation_id TEXT,
+    new_allocation_id    TEXT,
+    new_account_id       TEXT,
+    new_generation       INTEGER,
+    created_at           TEXT NOT NULL,
+    reissued_at          TEXT
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_lifecycle_live_number
+    ON number_lifecycle(number)
+    WHERE state IN ('ACTIVE','QUARANTINED','REISSUE_PENDING');
+CREATE INDEX IF NOT EXISTS idx_lifecycle_number
+    ON number_lifecycle(number, created_at);
+
+-- 操作编号幂等台账：同一 operation_id 重送同一参数返回原结果，换个参数 409。
+CREATE TABLE IF NOT EXISTS number_operations(
+    operation_id   TEXT PRIMARY KEY,
+    op_type        TEXT NOT NULL,
+    params_json    TEXT NOT NULL,
+    result_json    TEXT NOT NULL,
+    state          TEXT NOT NULL,
+    created_at     TEXT NOT NULL,
+    updated_at     TEXT NOT NULL
+);
 """
 
 

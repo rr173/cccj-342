@@ -26,6 +26,8 @@ from fastapi import FastAPI, HTTPException
 from . import db
 from .schemas import (
     AccountOpenReq,
+    AllocationEffectiveReq,
+    AllocationOpenReq,
     AuthorizeReq,
     BindReq,
     ConnectReq,
@@ -124,6 +126,7 @@ def _call_view(row) -> dict:
         "call_id": row["call_id"],
         "number": row["number"],
         "account_id": row["account_id"],
+        "allocation_id": row["allocation_id"] if "allocation_id" in row.keys() else None,
         "carrier": row["carrier"],
         "switch_endpoint": row["switch_endpoint"],
         "generation": row["generation"],
@@ -303,7 +306,12 @@ def enable_account(account_id: str) -> dict:
 
 @app.post("/subscribers/bind")
 def bind_number(req: BindReq) -> dict:
-    """绑定号码：一个号码只能绑一个账户。同账户重复绑定幂等，换账户 409。"""
+    """绑定号码：一个号码只能绑一个账户。同账户重复绑定幂等，换账户 409。
+
+    绑定写的是**当前分配**：有分配台账时只改当期分配（历史分配保留给在途通话）；
+    没有台账（既有数据）时退回旧的 subscriptions 语义。号码重新发放时由
+    /allocations 直接开启新一代分配，不走这里。
+    """
     conn = db.get_conn()
     conn.execute("BEGIN IMMEDIATE")
     try:
@@ -311,6 +319,35 @@ def bind_number(req: BindReq) -> dict:
         existing = conn.execute(
             "SELECT * FROM subscriptions WHERE number=?", (req.number,)
         ).fetchone()
+        current, _ = _resolve_allocation(conn, req.number)
+        if current is not None:
+            if current["account_id"] is not None:
+                conn.rollback()
+                if current["account_id"] == req.account_id:
+                    return {
+                        "number": req.number,
+                        "account_id": req.account_id,
+                        "allocation_id": current["allocation_id"],
+                        "bound": False,
+                        "idempotent": True,
+                    }
+                raise HTTPException(
+                    409,
+                    f"number {req.number} already bound to account"
+                    f" {current['account_id']}",
+                )
+            conn.execute(
+                "UPDATE number_allocations SET account_id=? WHERE allocation_id=?",
+                (req.account_id, current["allocation_id"]),
+            )
+            _upsert_subscription(conn, req.number, req.account_id)
+            conn.commit()
+            return {
+                "number": req.number,
+                "account_id": req.account_id,
+                "allocation_id": current["allocation_id"],
+                "bound": True,
+            }
         if existing is not None:
             conn.rollback()
             if existing["account_id"] == req.account_id:
@@ -427,6 +464,189 @@ def list_prices() -> dict:
     return {"current": current, "history": [dict(r) for r in rows]}
 
 
+# ---------------------------------------------------------------- 号码分配（回收 / 再发放）
+
+def _allocation_row(conn, allocation_id: str):
+    return conn.execute(
+        "SELECT * FROM number_allocations WHERE allocation_id=?", (allocation_id,)
+    ).fetchone()
+
+
+def _allocation_view(row) -> dict:
+    return {
+        "allocation_id": row["allocation_id"],
+        "number": row["number"],
+        "account_id": row["account_id"],
+        "effective_clock": row["effective_clock"],
+        "status": row["status"],
+        "opened_operation_id": row["opened_operation_id"],
+        "superseded_operation_id": row["superseded_operation_id"],
+        "superseded_at": row["superseded_at"],
+        "label": row["label"],
+    }
+
+
+def _resolve_allocation(conn, number: str, at_clock: Optional[int] = None):
+    """解析号码在 at_clock（缺省为交换机模拟时钟当前秒）时应使用的分配。
+
+    只取 effective_clock <= 该秒的最近一期；读取交换机时钟失败时退化为
+    clock=0，此时只会命中「显式立即生效（effective_clock<=0）」的分配，
+    绝不会凭猜测把号码判给尚未生效的新账户。返回 (row | None, clock_known)。
+    """
+    if at_clock is None:
+        from . import clock as _clock_mod
+        at_clock, clock_known = _clock_mod.ledger_clock_now()
+    else:
+        clock_known = True
+    row = conn.execute(
+        "SELECT * FROM number_allocations WHERE number=? AND effective_clock<=?"
+        " ORDER BY effective_clock DESC, created_at DESC LIMIT 1",
+        (number, at_clock),
+    ).fetchone()
+    return row, clock_known
+
+
+@app.post("/allocations")
+def open_allocation(req: AllocationOpenReq) -> dict:
+    """开启/接管一条号码分配。重送同一分配号必须参数一致（否则 409）。
+
+    - account_id 为空 = 这一期分配从没有过账户（旧客户从未绑定）；
+    - 同一号码先分配后补绑账户可用 /subscribers/bind，绑定只写当期的分配；
+    - 号码有在途电话不影响这里：在途电话按自己固化/选择的分配继续办理。
+    """
+    conn = db.get_conn()
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        existing = _allocation_row(conn, req.allocation_id)
+        if existing is not None:
+            same = (
+                existing["number"] == req.number
+                and existing["account_id"] == req.account_id
+                and existing["effective_clock"] == req.effective_at_clock
+            )
+            conn.rollback()
+            if not same:
+                raise HTTPException(
+                    409,
+                    {
+                        "error": "allocation_id_conflict",
+                        "allocation_id": req.allocation_id,
+                        "existing": _allocation_view(existing),
+                    },
+                )
+            return _allocation_view(existing) | {"idempotent": True}
+
+        if req.account_id is not None:
+            acct = _account_row(conn, req.account_id)
+            if acct["status"] != "ENABLED":
+                conn.rollback()
+                raise HTTPException(
+                    409,
+                    {
+                        "error": "account_not_enabled",
+                        "account_id": req.account_id,
+                        "note": "prepaid account must be enabled before it receives a number",
+                    },
+                )
+
+        # 同一号码里生效时刻不晚于本分配的旧期次，登记为被取代（只作历史，不影响解析）
+        conn.execute(
+            "UPDATE number_allocations SET status='SUPERSEDED',"
+            " superseded_operation_id=COALESCE(superseded_operation_id,?),"
+            " superseded_at=COALESCE(superseded_at,?)"
+            " WHERE number=? AND allocation_id!=? AND effective_clock<=?",
+            (req.operation_id, _now(), req.number, req.allocation_id,
+             req.effective_at_clock),
+        )
+        conn.execute(
+            "INSERT INTO number_allocations(allocation_id,number,account_id,"
+            "effective_clock,status,opened_operation_id,label,created_at)"
+            " VALUES(?,?,?,?, 'OPEN', ?,?,?)",
+            (req.allocation_id, req.number, req.account_id,
+             req.effective_at_clock, req.operation_id, req.label, _now()),
+        )
+        if req.account_id is not None:
+            _upsert_subscription(conn, req.number, req.account_id)
+        conn.commit()
+    except HTTPException:
+        conn.rollback()
+        raise
+    except Exception:
+        conn.rollback()
+        raise
+    return _allocation_view(_allocation_row(conn, req.allocation_id)) | {
+        "idempotent": False
+    }
+
+
+@app.post("/allocations/{allocation_id}/effective")
+def make_allocation_effective(allocation_id: str, req: AllocationEffectiveReq) -> dict:
+    """让一条分配在某模拟秒生效（幂等）：号码的“当前绑定”从此改由它作答。"""
+    conn = db.get_conn()
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        row = _allocation_row(conn, allocation_id)
+        if row is None:
+            conn.rollback()
+            raise HTTPException(404, "allocation not found")
+        conn.execute(
+            "UPDATE number_allocations SET effective_clock=? WHERE allocation_id=?",
+            (req.effective_at_clock, allocation_id),
+        )
+        # effective_clock<=0 视作「已显式生效」：号码的当前绑定改由本分配作答
+        if req.effective_at_clock <= 0 and row["account_id"] is not None:
+            _upsert_subscription(conn, row["number"], row["account_id"])
+        conn.commit()
+    except HTTPException:
+        conn.rollback()
+        raise
+    except Exception:
+        conn.rollback()
+        raise
+    return _allocation_view(_allocation_row(conn, allocation_id))
+
+
+@app.get("/allocations/{allocation_id}")
+def get_allocation(allocation_id: str) -> dict:
+    row = _allocation_row(db.get_conn(), allocation_id)
+    if row is None:
+        raise HTTPException(404, "allocation not found")
+    result = _allocation_view(row)
+    result["calls"] = [
+        _call_view(r)
+        for r in db.get_conn().execute(
+            "SELECT * FROM calls WHERE allocation_id=? ORDER BY selected_at",
+            (allocation_id,),
+        ).fetchall()
+    ]
+    return result
+
+
+@app.get("/numbers/{number}/allocations")
+def list_number_allocations(number: str) -> dict:
+    conn = db.get_conn()
+    rows = conn.execute(
+        "SELECT * FROM number_allocations WHERE number=? ORDER BY effective_clock, created_at",
+        (number,),
+    ).fetchall()
+    current, clock_known = _resolve_allocation(conn, number)
+    return {
+        "number": number,
+        "clock_known": clock_known,
+        "current_allocation": _allocation_view(current) if current else None,
+        "allocations": [_allocation_view(r) for r in rows],
+    }
+
+
+def _upsert_subscription(conn, number: str, account_id: str) -> None:
+    conn.execute(
+        "INSERT INTO subscriptions(number,account_id,bound_at) VALUES(?,?,?)"
+        " ON CONFLICT(number) DO UPDATE SET account_id=excluded.account_id,"
+        " bound_at=excluded.bound_at",
+        (number, account_id, _now()),
+    )
+
+
 # ---------------------------------------------------------------- 通话：授权
 
 @app.post("/calls/authorize")
@@ -476,19 +696,64 @@ def authorize_call(req: AuthorizeReq) -> dict:
                 "call": _call_view(row),
             }
 
-        sub = conn.execute(
-            "SELECT account_id FROM subscriptions WHERE number=?", (req.number,)
-        ).fetchone()
-        if sub is None:
+        # 解析本次通话应使用的分配：
+        #   ① 交换机选择时已固化 allocation_id -> 只认它（号码再发放也不改道）；
+        #      旧分配从未绑定账户 -> 这通电话按未绑定处理，不因号码后来被发放而改扣新账户。
+        #   ② 没有固化（历史数据/号码未受回收管理）-> 解析号码当前生效的分配；
+        #      解析不出就不计费，交给交换机按未绑定处理。
+        alloc_id = req.allocation_id
+        alloc_source = "pinned"
+        if alloc_id is not None:
+            alloc = _allocation_row(conn, alloc_id)
+            if alloc is None:
+                conn.rollback()
+                raise HTTPException(
+                    409,
+                    {
+                        "error": "unknown_allocation",
+                        "allocation_id": alloc_id,
+                        "note": "switch pinned an allocation the ledger never opened",
+                    },
+                )
+            if alloc["number"] != req.number:
+                conn.rollback()
+                raise HTTPException(
+                    409,
+                    {
+                        "error": "allocation_number_mismatch",
+                        "allocation_id": alloc_id,
+                        "allocation_number": alloc["number"],
+                        "call_number": req.number,
+                    },
+                )
+            account_id = alloc["account_id"]
+        else:
+            alloc_source = "resolved"
+            if req.simulate_clock_unavailable:
+                alloc, _known = None, False
+            else:
+                alloc, _known = _resolve_allocation(conn, req.number)
+            if alloc is None:
+                # 解析不出任何生效分配：按未绑定处理，绝不猜测新账户
+                sub = conn.execute(
+                    "SELECT account_id FROM subscriptions WHERE number=?",
+                    (req.number,),
+                ).fetchone()
+                account_id = sub["account_id"] if sub else None
+            else:
+                alloc_id = alloc["allocation_id"]
+                account_id = alloc["account_id"]
+        if account_id is None:
             conn.commit()
             return {
                 "call_id": req.call_id,
                 "number": req.number,
+                "allocation_id": alloc_id,
+                "allocation_source": alloc_source,
                 "billed": False,
                 "authorized": True,
                 "reason": "number not bound to any account; call passes through unbilled",
             }
-        account_id = sub["account_id"]
         acct = _account_row(conn, account_id)
         if acct["status"] != "ENABLED":
             conn.commit()
@@ -505,11 +770,12 @@ def authorize_call(req: AuthorizeReq) -> dict:
         totals = _account_totals(conn, account_id)
         if totals["available"] < price:
             conn.execute(
-                "INSERT INTO calls(call_id,number,account_id,carrier,switch_endpoint,"
-                "generation,price_per_block,status,stop_reason,selected_at,updated_at)"
-                " VALUES(?,?,?,?,?,?,?, 'DENIED', 'insufficient_funds_for_first_block', ?,?)",
-                (req.call_id, req.number, account_id, req.carrier, req.switch_endpoint,
-                 req.generation, price, _now(), _now()),
+                "INSERT INTO calls(call_id,number,account_id,allocation_id,carrier,"
+                "switch_endpoint,generation,price_per_block,status,stop_reason,"
+                "selected_at,updated_at)"
+                " VALUES(?,?,?,?,?,?,?,?, 'DENIED', 'insufficient_funds_for_first_block', ?,?)",
+                (req.call_id, req.number, account_id, alloc_id, req.carrier,
+                 req.switch_endpoint, req.generation, price, _now(), _now()),
             )
             conn.commit()
             raise HTTPException(
@@ -523,11 +789,12 @@ def authorize_call(req: AuthorizeReq) -> dict:
             )
 
         conn.execute(
-            "INSERT INTO calls(call_id,number,account_id,carrier,switch_endpoint,"
-            "generation,price_per_block,status,authorized_blocks,selected_at,"
-            "authorized_at,updated_at) VALUES(?,?,?,?,?,?,?, 'AUTHORIZED',1,?,?,?)",
-            (req.call_id, req.number, account_id, req.carrier, req.switch_endpoint,
-             req.generation, price, _now(), _now(), _now()),
+            "INSERT INTO calls(call_id,number,account_id,allocation_id,carrier,"
+            "switch_endpoint,generation,price_per_block,status,authorized_blocks,"
+            "selected_at,authorized_at,updated_at)"
+            " VALUES(?,?,?,?,?,?,?,?, 'AUTHORIZED',1,?,?,?)",
+            (req.call_id, req.number, account_id, alloc_id, req.carrier,
+             req.switch_endpoint, req.generation, price, _now(), _now(), _now()),
         )
         _event_once(conn, req.call_id, "AUTHORIZE", "block-1",
                     f"first block authorized at price {price}")
@@ -545,6 +812,8 @@ def authorize_call(req: AuthorizeReq) -> dict:
     return {
         "call_id": req.call_id,
         "account_id": account_id,
+        "allocation_id": alloc_id,
+        "allocation_source": alloc_source,
         "billed": True,
         "authorized": ext["ok"],
         "authorized_seconds": row["authorized_blocks"] * BLOCK,
@@ -968,16 +1237,31 @@ def account_detail(account_id: str) -> dict:
             (account_id,),
         ).fetchall()
     ]
+    # 当前绑定号码：以「模拟时钟此刻生效的分配」为准。隔离中（已停用未再发放）
+    # 或已再发放给别人的号码不再算作本账户的当前绑定；余额/在途/历史费用原样留下。
+    from . import clock as _clock_mod
+    now_clock, _known = _clock_mod.ledger_clock_now()
+    current_numbers, held_by_other_alloc = [], []
+    for number in numbers:
+        alloc, _known = _resolve_allocation(conn, number, at_clock=now_clock)
+        if alloc is not None and alloc["account_id"] != account_id:
+            held_by_other_alloc.append(
+                {"number": number, "current_allocation": _allocation_view(alloc)}
+            )
+            continue
+        current_numbers.append(number)
     active = conn.execute(
         "SELECT call_id, number, carrier, status, authorized_blocks, charged_blocks,"
-        " charged_amount, last_switch_seconds FROM calls"
+        " charged_amount, last_switch_seconds, allocation_id FROM calls"
         " WHERE account_id=? AND status IN ('AUTHORIZED','ACTIVE') ORDER BY selected_at",
         (account_id,),
     ).fetchall()
     return {
         "account_id": account_id,
         "status": acct["status"],
-        "numbers": numbers,
+        "numbers": current_numbers,
+        "all_bound_numbers": numbers,
+        "numbers_bound_elsewhere_now": held_by_other_alloc,
         **totals,
         "active_calls": [dict(r) for r in active],
     }

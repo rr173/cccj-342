@@ -53,6 +53,26 @@ CREATE TABLE IF NOT EXISTS subscriptions(
 );
 CREATE INDEX IF NOT EXISTS idx_sub_account ON subscriptions(account_id);
 
+-- 号码分配（一期绑定一条）：
+-- 「号码回收再发放」需要同时记住旧客户的分配与新客户的分配——旧分配在途的
+-- 电话继续按旧账户授权/扣费/结算，新客户的新电话按新账户办理。
+-- subscriptions 仍表示「当前绑定」（每个号码一行，账户详情用它作答）。
+-- 分配的生效秒来自交换机模拟时钟：allocation_effective_clock <= now 的最近一期
+-- 即为该号码的当前分配；从未绑定账户的分配 account_id 为 NULL，按未绑定处理。
+CREATE TABLE IF NOT EXISTS number_allocations(
+    allocation_id          TEXT PRIMARY KEY,
+    number                 TEXT NOT NULL,
+    account_id             TEXT REFERENCES accounts(account_id),
+    effective_clock        INTEGER NOT NULL,
+    status                 TEXT NOT NULL CHECK(status IN ('OPEN','SUPERSEDED')),
+    opened_operation_id    TEXT,
+    superseded_operation_id TEXT,
+    label                  TEXT,
+    created_at             TEXT NOT NULL,
+    superseded_at          TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_alloc_number ON number_allocations(number, effective_clock);
+
 -- 充值单：按 recharge_id 全局幂等
 CREATE TABLE IF NOT EXISTS recharges(
     recharge_id  TEXT PRIMARY KEY,
@@ -135,4 +155,11 @@ CREATE TABLE IF NOT EXISTS usage_reports(
 
 def init_db() -> None:
     with _init_lock:
-        get_conn().executescript(SCHEMA)
+        conn = get_conn()
+        conn.executescript(SCHEMA)
+        existing = {
+            r["name"] for r in conn.execute("PRAGMA table_info(calls)").fetchall()
+        }
+        if "allocation_id" not in existing:
+            conn.execute("ALTER TABLE calls ADD COLUMN allocation_id TEXT")
+        conn.commit()
