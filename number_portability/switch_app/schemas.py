@@ -55,3 +55,40 @@ class ExecuteReq(BaseModel):
     outcome: Literal["succeed", "fail"]
     reason: Optional[str] = None
     notify_url: Optional[str] = None  # 演练用：执行完真实回调号码管理服务
+
+
+# ---------------------------------------------------------------- 客服排队
+
+class QueueRegisterReq(BaseModel):
+    endpoint: str
+    invite_ttl_seconds: int = Field(gt=0)  # 邀请有效秒数（正整数）
+
+
+class AgentOnlineReq(BaseModel):
+    agent_id: str
+    # 上线时一并加入的队列（接入点）；也可上线后用 /agents/{id}/queues 再加入
+    queues: list[str] = []
+
+
+class AgentJoinQueueReq(BaseModel):
+    endpoint: str
+
+
+class DispatchReq(BaseModel):
+    # 默认只分派一轮（至多发出一个邀请）；给演练保留一次触发多轮的开关
+    max_invitations: int = Field(default=1, ge=1)
+
+
+class InvitationAcceptReq(BaseModel):
+    # 演练：坐席接受后，交换机已把席位占住，但「接通结果暂未知」
+    # （账务不可达/接通回复丢失）。席位仍不得借给另一通来电。
+    drop_billing_reply: bool = False
+    simulate_lost_authorize_reply: bool = False
+
+
+class InvitationRejectReq(BaseModel):
+    reason: Optional[str] = None
+
+
+class ClockAdvanceReq(BaseModel):
+    to_seconds: int = Field(ge=0)  # 只能把模拟时钟推进到不小于当前的秒数

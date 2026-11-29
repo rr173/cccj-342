@@ -18,6 +18,11 @@ import httpx
 from fastapi import FastAPI, HTTPException
 
 from . import db
+from .queue_helpers import (
+    clock_now as _clock_now,
+    ensure_clock_initialized,
+    release_queue_seat as _release_queue_seat,
+)
 from .schemas import (
     AdvanceReq,
     ConfirmReq,
@@ -31,7 +36,7 @@ from .schemas import (
 LEDGER_URL = __import__("os").environ.get("LEDGER_URL", "http://127.0.0.1:8002")
 BLOCK = 60
 
-app = FastAPI(title="Switch Simulator (independent DB)", version="1.1")
+app = FastAPI(title="Switch Simulator (independent DB)", version="1.2")
 
 
 def _now() -> str:
@@ -41,6 +46,7 @@ def _now() -> str:
 @app.on_event("startup")
 def _startup() -> None:
     db.init_db()
+    ensure_clock_initialized()
 
 
 @app.get("/health")
@@ -115,6 +121,9 @@ def _call_brief(row) -> dict:
         "confirmed_at": row["confirmed_at"],
         "ended_at": row["ended_at"],
         "reason": row["reason"],
+        "queue_endpoint": row["queue_endpoint"],
+        "queue_state": row["queue_state"],
+        "enqueue_seq": row["enqueue_seq"],
     }
 
 
@@ -169,20 +178,52 @@ def select_call(req: SelectionReq) -> dict:
         ).fetchone()
 
         call_id = "call-" + uuid.uuid4().hex
-        conn.execute(
-            "INSERT INTO calls(call_id,number,carrier,endpoint,generation,status,"
-            "switch_pending,selected_at) VALUES(?,?,?,?,?,?,?,?)",
-            (
-                call_id,
-                req.number,
-                route["carrier"],
-                route["endpoint"],
-                route["generation"],
-                "PENDING",
-                pending["switch_id"] if pending else None,
-                _now(),
-            ),
-        )
+        # 接入点登记了客服队列则入队等待坐席；否则沿用原接听方式（queue_state=NONE）。
+        # 来电以选择瞬间固化的接入点决定是否入队；号码携转后新选路的来电才用新接入点。
+        queue = conn.execute(
+            "SELECT endpoint, invite_ttl_sec FROM call_queues WHERE endpoint=?",
+            (route["endpoint"],),
+        ).fetchone()
+        if queue is not None:
+            seq_row = conn.execute(
+                "SELECT COALESCE(MAX(enqueue_seq),0)+1 AS next_seq FROM calls"
+                " WHERE queue_endpoint IS NOT NULL"
+            ).fetchone()
+            enqueue_seq = seq_row["next_seq"]
+            conn.execute(
+                "INSERT INTO calls(call_id,number,carrier,endpoint,generation,status,"
+                "switch_pending,selected_at,queue_endpoint,queue_state,enqueue_seq)"
+                " VALUES(?,?,?,?,?,?,?,?,?, 'QUEUED', ?)",
+                (
+                    call_id,
+                    req.number,
+                    route["carrier"],
+                    route["endpoint"],
+                    route["generation"],
+                    "PENDING",
+                    pending["switch_id"] if pending else None,
+                    _now(),
+                    queue["endpoint"],
+                    enqueue_seq,
+                ),
+            )
+            queued = True
+        else:
+            conn.execute(
+                "INSERT INTO calls(call_id,number,carrier,endpoint,generation,status,"
+                "switch_pending,selected_at) VALUES(?,?,?,?,?,?,?,?)",
+                (
+                    call_id,
+                    req.number,
+                    route["carrier"],
+                    route["endpoint"],
+                    route["generation"],
+                    "PENDING",
+                    pending["switch_id"] if pending else None,
+                    _now(),
+                ),
+            )
+            queued = False
         conn.commit()
     except HTTPException:
         raise
@@ -197,6 +238,9 @@ def select_call(req: SelectionReq) -> dict:
         "generation": route["generation"],
         "call_status": "PENDING",
         "switch_pending": pending["switch_id"] if pending else None,
+        "queued": queued,
+        "queue_state": "QUEUED" if queued else "NONE",
+        "enqueue_seq": enqueue_seq if queued else None,
     }
 
 
@@ -204,7 +248,26 @@ def select_call(req: SelectionReq) -> dict:
 
 @app.post("/calls/{call_id}/confirm")
 def confirm_call(call_id: str, req: ConfirmReq) -> dict:
-    """接通/拒接。
+    """普通确认入口：入队来电必须经坐席接受，不能用本接口绕过排队。"""
+    conn = db.get_conn()
+    call = conn.execute("SELECT * FROM calls WHERE call_id=?", (call_id,)).fetchone()
+    if call is None:
+        raise HTTPException(404, "call not found")
+    if call["queue_state"] in ("QUEUED", "RINGING"):
+        raise HTTPException(
+            409,
+            {
+                "error": "agent_accept_required",
+                "call_id": call_id,
+                "queue_state": call["queue_state"],
+                "note": "queued call can only be connected after an agent accepts an invitation",
+            },
+        )
+    return _confirm_core(call_id, req, via_agent=False)
+
+
+def _confirm_core(call_id: str, req: ConfirmReq, *, via_agent: bool) -> dict:
+    """接通/拒接的既有实现（坐席接受邀请后复用同一条预付费接通路径）。
 
     接通前先向账务服务申请第一段授权：
       - 账户已启用且付不起 -> 呼叫失败（不接通、不收费）；
@@ -241,6 +304,7 @@ def confirm_call(call_id: str, req: ConfirmReq) -> dict:
                 " ended_at=?, billing_sync='SYNCED' WHERE call_id=?",
                 (req.reason, _now(), _now(), call_id),
             )
+            _release_queue_seat(conn, call_id)
             conn.commit()
         except Exception:
             conn.rollback()
@@ -275,7 +339,12 @@ def confirm_call(call_id: str, req: ConfirmReq) -> dict:
         )
         raise HTTPException(
             503,
-            f"billing authorization outcome unknown; call kept PENDING for safe retry: {exc}",
+            {
+                "error": "authorize_outcome_unknown",
+                "call_id": call_id,
+                "detail": f"billing authorization outcome unknown; "
+                          f"call kept PENDING for safe retry: {exc}",
+            },
         ) from exc
 
     if status == 402 or (status == 200 and body.get("authorized") is False):
@@ -294,6 +363,7 @@ def confirm_call(call_id: str, req: ConfirmReq) -> dict:
                     call_id,
                 ),
             )
+            _release_queue_seat(conn, call_id)
             conn.commit()
         except Exception:
             conn.rollback()
@@ -385,6 +455,12 @@ def confirm_call(call_id: str, req: ConfirmReq) -> dict:
                 ledger_charged,
                 call_id,
             ),
+        )
+        # 坐席接受后即占用席位；CONNECTED 后仍由该坐席处理，直到失败/停话/挂机才释放
+        conn.execute(
+            "UPDATE calls SET queue_state='ACCEPTED' WHERE call_id=?"
+            " AND queue_endpoint IS NOT NULL AND queue_state IN ('RINGING','ACCEPTED')",
+            (call_id,),
         )
         conn.commit()
     except Exception:
@@ -509,6 +585,7 @@ def advance_call(call_id: str, req: AdvanceReq) -> dict:
                 " WHERE call_id=? AND status='CONNECTED'",
                 (_now(), call_id),
             )
+            _release_queue_seat(conn, call_id)
             conn.commit()
         except Exception:
             conn.rollback()
@@ -643,6 +720,7 @@ def _finalize_stop(call, paid_seconds: int, reason: str) -> dict:
             " billing_status='BILLED' WHERE call_id=? AND status='CONNECTED'",
             (reason, _now(), call_id),
         )
+        _release_queue_seat(conn, call_id)
         conn.commit()
     except Exception:
         conn.rollback()
@@ -698,6 +776,7 @@ def _stop_unpaid(call, elapsed: int, reason: str, ledger_body: dict,
                 call_id,
             ),
         )
+        _release_queue_seat(conn, call_id)
         conn.commit()
     except Exception:
         conn.rollback()
@@ -770,9 +849,36 @@ def hangup_call(call_id: str, req: Optional[HangupReq] = None) -> dict:
                     504, {"error": "reply_lost_after_processing", "call_id": call_id}
                 )
             return {**_call_brief(row or call), "idempotent": True}
-        if call["status"] != "CONNECTED":
+        if call["status"] not in ("PENDING", "CONNECTED", "FAILED"):
             conn.rollback()
-            raise HTTPException(409, f"only CONNECTED call can hang up, got {call['status']}")
+            raise HTTPException(409, f"call already terminal: {call['status']}")
+
+        if call["status"] == "PENDING":
+            # 等待/响铃中的来电挂机：从未接通、不收费，直接离队。
+            # 若邀请已被接受但尚未接通（结果未知的间隙），先撤销账务可能存在的授权。
+            conn.execute(
+                "UPDATE calls SET status='HUNG_UP', ended_at=?, reason=?,"
+                " billing_sync='SYNCED' WHERE call_id=?",
+                (_now(), "caller_hangup", call_id),
+            )
+            conn.execute(
+                "UPDATE invitations SET state='REVOKED', decided_clock=?, decided_at=?,"
+                " note=COALESCE(note,'caller hung up before answer')"
+                " WHERE call_id=? AND state='RINGING'",
+                (_clock_now(conn), _now(), call_id),
+            )
+            _release_queue_seat(conn, call_id, closed=True)
+            conn.commit()
+            try:
+                _ledger_post("/calls/cancel", {"call_id": call_id})
+            except LedgerUnavailable:
+                _update_billing(call_id, billing_sync="CANCEL_PENDING")
+            row = db.get_conn().execute(
+                "SELECT * FROM calls WHERE call_id=?", (call_id,)
+            ).fetchone()
+            return {**_call_brief(row), "settled_seconds": 0, "billed": False,
+                    "note": "caller left the queue before connection; no charge"}
+
         elapsed = call["elapsed_seconds"]
         conn.execute(
             "UPDATE calls SET status='HUNG_UP', ended_at=?, reason=COALESCE(reason,?),"
@@ -784,6 +890,7 @@ def hangup_call(call_id: str, req: Optional[HangupReq] = None) -> dict:
                 call_id,
             ),
         )
+        _release_queue_seat(conn, call_id)
         conn.commit()
     except HTTPException:
         raise
@@ -927,6 +1034,7 @@ def _force_terminal(call_id: str, reason: dict, ledger_ended: bool):
                 " WHERE call_id=? AND status='CONNECTED'",
                 (_now(), str(reason), call_id),
             )
+        _release_queue_seat(conn, call_id)
         conn.commit()
     except Exception:
         conn.rollback()
@@ -1208,3 +1316,11 @@ def list_calls(status: Optional[str] = None, generation: Optional[int] = None) -
     sql += " ORDER BY selected_at"
     rows = db.get_conn().execute(sql, params).fetchall()
     return {"calls": [_call_brief(r) for r in rows]}
+
+
+# ---------------------------------------------------------------- 客服排队路由
+# 放在文件末尾导入：contact_center 单向依赖本模块已定义的 _confirm_core 等函数，
+# 避免循环导入。
+from .contact_center import router as _contact_center_router  # noqa: E402
+
+app.include_router(_contact_center_router)

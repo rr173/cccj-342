@@ -25,11 +25,13 @@ pip install -r requirements.txt          # 或使用仓库旁的 .venv
 ### 一键复跑全部演示（推荐）
 
 ```bash
-.venv/bin/python tests/run_demo.py
+.venv/bin/python tests/run_demo.py          # 预付费计费 + 携转 + 故障注入（45 项，含重启核清）
+.venv/bin/python -I tests/run_cc_demo.py    # 客服排队/分派（51 项，含重启续办）
 ```
 
-它会清空三个库 → 启动三服务 → 跑第一阶段 → **保留数据重启三服务** → 跑重启后
-核清阶段。两个阶段共 45 项断言，全部通过才返回 0。直接观察计费行为：
+`run_demo.py` 会清空三个库 → 启动三服务 → 跑第一阶段 → **保留数据重启三服务** →
+跑重启后核清阶段，全部通过才返回 0。客服演示 `run_cc_demo.py` 同样两阶段复跑。
+直接观察计费行为：
 
 ```bash
 .venv/bin/python tests/demo_billing.py        # 第一阶段（计费 + 携转 + 故障注入）
@@ -125,6 +127,79 @@ DEMO=port RESTART_CONTEXT='[...]' ./restart_services.sh   # 重启后 4 项
   - `POST /maintenance/sync-billing` 把未同步事实补送账务并核清（场景 6.4）。
 - 已结束通话不会被迟到回复复活。
 
+## 客服排队与分派（contact center）
+
+在交换机模拟器内新增一套可通过 HTTP 演练的排队/分派能力，全部状态落在交换机自己的
+SQLite，重启可恢复；只用模拟坐席和已有的通话、账务服务，不拨号、不接外部电信系统。
+
+### 14. 队列登记与入队
+- `POST /contact-center/queues`：一个接入点至多登记一个客服队列，登记时指定
+  **邀请有效秒数（正整数）**；重复登记 409。
+- 来电在**选择路由瞬间**按固化的接入点决定是否入队（两条现有呼叫入口
+  `号码管理 /calls/select` 与 `交换机 /calls/select` 都适用）：
+  - 接入点登记了队列 → 来电 `queue_state=QUEUED` 等待坐席，取得全局 `enqueue_seq`；
+  - 没登记队列 → `queue_state=NONE`，沿用原即时接听方式，行为与原来完全一致。
+- 号码携转后：**已选路的来电继续留在原接入点/原队列**；后来才选路的来电用新接入点。
+  等待或响铃中的来电仍占用其原接入点（退役检查仍把 PENDING 计为占用）。
+- 入队来电**不能用普通 `POST /calls/{id}/confirm` 绕过坐席接受**（返回 409
+  `agent_accept_required`，号码管理入口同样被挡）。
+
+### 15. 坐席、席位与全局唯一占用
+- `POST /contact-center/agents/online`（可带 `queues` 一次加入多个队列）、
+  `POST /contact-center/agents/{id}/offline`、`POST /contact-center/agents/{id}/queues`、
+  `GET /contact-center/agents[/{id}]`。
+- 坐席可加入多个队列，但**全局同一时刻最多处理一个邀请或一通通话**。该不变量由
+  SQLite 部分唯一索引兜底（`idx_inv_live_agent`），并发分派也不会发出两个活动邀请。
+- 席位在三种情况下释放（坐席仍在线即可接新邀请）：**接入失败、正常挂机、因余额停话**。
+  释放时活动邀请收口为 `COMPLETED`（记录保留可查），来电 `queue_state=CLOSED`。
+
+### 16. 分派纪律
+- `POST /contact-center/dispatch`：按**全局入队先后**（`enqueue_seq`）扫描，给**最早
+  存在合适空闲坐席**的来电发一个邀请；更早的来电暂时没有可用坐席时，先处理后面的来电。
+- 合适坐席 = 在线 + 加入了该队列 + 当前全局空闲 + 此前未拒绝/未答过本来电；
+  多个坐席可接同一来电时**按坐席 ID 升序**选人。
+- 每通来电同一时刻至多一个活动邀请（部分唯一索引 `idx_inv_live_call` 兜底）。
+
+### 17. 邀请的接受、拒绝、到期与下线
+- `POST /contact-center/invitations/{id}/accept|reject`、
+  `GET /contact-center/invitations[/{id}]`。
+- **拒绝或到期未答**：来电保留原排队顺序（`enqueue_seq` 不变）回到 `QUEUED`，
+  且不再向该坐席重发**本来电**的邀请；该坐席仍可接别的来电。
+- **模拟时钟**驱动到期：`POST /contact-center/clock/advance`（秒，单调不减）。
+  推进后已到 `expires_clock` 的 RINGING 邀请立即 `EXPIRED`；即使没先触发分派，
+  **到达截止时刻的那次接受也会被即时判到期**（409 `invitation_expired`）。
+- **坐席下线**撤销其未接受（RINGING）的邀请（`REVOKED`），来电重新可分派；
+  已接受的来电继续由该坐席处理到结束，下线坐席不接新邀请。
+- 来电方通过**原有挂机入口** `POST /calls/{id}/hangup` 离队：等待/响铃中挂机
+  从未接通、不收费，响铃邀请被撤销。
+
+### 18. 接受即走原预付费接通；结果未知时席位保留
+- 坐席接受后用**原 call_id、原固化路由**复用既有 `_confirm_core` 接通路径，
+  授权/扣费规则与普通来电完全一致；等待、邀请、未实际接通均不收费。
+- **接受先落盘**（邀请 `ACCEPTED`、席位占住），再做账务 HTTP：
+  - 接通回复丢失（504）或授权暂不确定（503）：呼叫保持 PENDING、**席位绝不借给
+    另一通来电**；用同一邀请重试由账务按 call_id 幂等处理，不重复占用。
+  - 一通来电待核清**不阻止其他空闲坐席**接听别的来电。
+  - 一旦交换机确认接入失败、正常挂机或因余额停话，席位立即重新可分派。
+- 迟到/重复的接受/拒绝不能替另一个邀请接通，也不能使已结束的来电恢复
+  （非 RINGING 邀请一律 409；已结束来电的重复挂机幂等不重复收费）。
+
+### 19. 重启可查询、可续办
+- 队列、坐席、成员关系、邀请（含 RINGING/ACCEPTED）、模拟时钟、来电排队状态全部在
+  交换机 SQLite。重启后 `GET /contact-center/queue-calls`、
+  `GET /contact-center/invitations`、`GET /contact-center/agents/{id}` 仍可查询，
+  并可继续 `dispatch`、接受邀请与对未决接听 `sync-billing` 核清。
+
+### 20. 客服演示（可复跑）
+```bash
+.venv/bin/python -I tests/run_cc_demo.py
+# 或分两步：
+.venv/bin/python -I tests/demo_contact_center.py
+DEMO=contact CC_RESTART_CONTEXT='{...}' ./restart_services.sh
+```
+覆盖：跨队列争用同一坐席、邀请到期后的改派、接通结果未知时席位的保留与释放、
+拒绝保序、下线语义、等待中挂机离队、模拟时钟边界，以及重启后查询/续分派/核清。
+
 ## 既有携转语义（保持不变）
 
 ### 9. 一个号码只归一家；整批申请现归属必须相同
@@ -178,13 +253,26 @@ DEMO=port RESTART_CONTEXT='[...]' ./restart_services.sh   # 重启后 4 项
 `GET /switches/{id}`、`GET /switches/by-port/{port_id}`、
 `GET /routes/generations`、`GET /endpoints/retire-check`
 
+交换机客服排队（:8001，contact center）：
+`POST /contact-center/queues`、`GET /contact-center/queues`、
+`POST /contact-center/agents/online`、`POST /contact-center/agents/{id}/offline`、
+`POST /contact-center/agents/{id}/queues`、`GET /contact-center/agents[/{id}]`、
+`POST /contact-center/dispatch`、
+`POST /contact-center/invitations/{id}/accept`、
+`POST /contact-center/invitations/{id}/reject`、
+`GET /contact-center/invitations[/{id}]`、
+`POST /contact-center/clock/advance`、`GET /contact-center/clock`、
+`GET /contact-center/queue-calls`
+
 ## 目录
 
 ```
 number_app/   号码管理服务（独立 DB）
 switch_app/   交换机模拟器（独立 DB；计费只经 HTTP 调账务）
+               内含 contact_center.py（客服排队/分派路由）、queue_helpers.py（共用持久化辅助）
 ledger_app/   账务服务（独立 DB；账户/绑定/充值/单价/授权/扣费）
 tests/        demo_billing.py + run_demo.py（计费全流程与重启核清）
+              demo_contact_center.py + run_cc_demo.py（客服排队/分派与重启续办）
               demo_scenario.py + test_submit_unknown.py（既有携转回归）
 data/         三个 SQLite 文件（运行时生成，互不同步表结构）
 run_services.sh / stop_services.sh / restart_services.sh

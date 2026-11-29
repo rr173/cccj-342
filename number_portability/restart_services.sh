@@ -10,6 +10,9 @@ sleep 1
 if [ "${DEMO:-billing}" = "port" ]; then
   ctx="${RESTART_CONTEXT:?need RESTART_CONTEXT env var from the portability demo}"
   DEMO_AFTER_RESTART=1 RESTART_CONTEXT="$ctx" .venv/bin/python tests/demo_scenario.py
+elif [ "${DEMO:-billing}" = "contact" ]; then
+  ctx="${CC_RESTART_CONTEXT:?need CC_RESTART_CONTEXT env var from the contact center demo}"
+  CC_AFTER_RESTART=1 CC_RESTART_CONTEXT="$ctx" .venv/bin/python -I tests/demo_contact_center.py
 else
   ctx="${BILLING_RESTART_CONTEXT:?need BILLING_RESTART_CONTEXT env var from the billing demo}"
   DEMO_AFTER_RESTART=1 BILLING_RESTART_CONTEXT="$ctx" .venv/bin/python tests/demo_billing.py
